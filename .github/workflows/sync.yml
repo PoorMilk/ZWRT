@@ -1,0 +1,56 @@
+name: Sync ZWRT
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 每天 16:00 UTC = 次日 00:00 北京时间，把 fxfall/ZWRT@next 同步到本 fork 的 next
+    - cron: '0 16 * * *'
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  UPSTREAM_REPO: fxfall/ZWRT
+  UPSTREAM_BRANCH: next
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync upstream
+        run: |
+          git config user.name "PoorMilk"
+          git config user.email "PoorMilk@users.noreply.github.com"
+          git remote add upstream https://github.com/${UPSTREAM_REPO}
+          git fetch origin
+          git fetch upstream
+          git reset --hard upstream/${UPSTREAM_BRANCH}
+          # 只保留本 fork 自己的编译流水线（ci/ 与 .github/workflows/ 下的自定义 workflow）
+          git checkout origin/next -- \
+            ci \
+            .github/workflows/firmware.yml \
+            .github/workflows/toolchain.yml \
+            .github/workflows/poll-upstream.yml \
+            .github/workflows/docker-env.yml \
+            .github/workflows/sync.yml || true
+          git add .
+          git commit -m "Sync upstream" || true
+          git push -f origin HEAD:next
+
+      - name: Clean old workflow runs
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh run list --repo "${{ github.repository }}" --limit 100 --json databaseId \
+            --jq '.[6:] | .[].databaseId' | while read -r run_id; do
+              if [ -n "$run_id" ]; then
+                gh run delete "$run_id" --repo "${{ github.repository }}" || true
+              fi
+            done
