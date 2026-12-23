@@ -65,7 +65,7 @@ jobs:
           path: /tmp/upstream-poll-state
           key: upstream-poll-${{ steps.upstream.outputs.target }}-${{ steps.upstream.outputs.sha }}
 
-      - name: Decide whether to trigger build-firmware.yml
+      - name: Decide whether to trigger firmware.yml
         id: decide
         env:
           GH_TOKEN: ${{ github.token }}
@@ -109,13 +109,19 @@ jobs:
                   break
           ' "$TARGET" "$UPSTREAM_SHA")"
 
+          # 只改了 ci/ 或 .github/ 的提交（流水线自身维护）不触发固件编译
+          COMMIT_FILES="$(gh api "repos/${GH_REPO}/commits/${UPSTREAM_SHA}" --jq '.files[].filename' 2>/dev/null || true)"
+          NON_CI_FILE="$(printf '%s\n' "$COMMIT_FILES" | grep -vE '^(ci/|\.github/)' | head -n1 || true)"
+
           SHOULD_TRIGGER="false"
           REASON=""
           if [ "$FORCE_TRIGGER" = "true" ]; then
             SHOULD_TRIGGER="true"
             REASON="force_trigger=true requested via workflow_dispatch"
           elif [ "$ACTIVE_RUNS" -gt 0 ]; then
-            REASON="build-firmware.yml already has ${ACTIVE_RUNS} active run(s); deferring until it finishes"
+            REASON="firmware.yml already has ${ACTIVE_RUNS} active run(s); deferring until it finishes"
+          elif [ -n "$COMMIT_FILES" ] && [ -z "$NON_CI_FILE" ]; then
+            REASON="Commit ${UPSTREAM_SHA:0:8} only touches ci/ or .github/ (pipeline-only change); skipping firmware build"
           elif [ "$CACHE_HIT" = "true" ]; then
             REASON="Commit ${UPSTREAM_SHA:0:8} was already triggered in a previous poll (dedup cache hit)"
           elif [ -n "$MATCHED_TAG" ]; then

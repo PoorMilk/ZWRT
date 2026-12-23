@@ -8,7 +8,7 @@
 | ZTE ZXHN F7005TV3 | `zte_f7005tv3` | 自动编译，未实测 |
 | STAR SG350H（兼容 SG351 / SG350 v1.1） | `star_sg350h` | 自动编译，未实测 |
 
-内置 `luci-app-zte-iptv`（VLAN / 组播绑定），在线 APK 源提供 prism、lumen、lxc、aegis、ddns、ksmbd 等可选包（默认不装进固件）。产物见 Release，`latest` 始终指向最新一次构建。
+内置 `luci-app-zte-iptv`（VLAN / 组播绑定），在线 APK 源提供 prism、lumen、lxc、aegis、ddns、ksmbd 等可选包（默认不装进固件）。产物见 Release，`latest` 指向最新一次 `all` 构建（三款齐全）。
 刷前务必备份原厂分区，确认 TTL 救砖方式。License: MIT / GPL-2.0
 
 
@@ -24,9 +24,9 @@
 | --- | --- | --- | --- |
 | `firmware.yml` | ZWRT Firmware | 每周四 18:00 UTC（周五 02:00 北京）+ 手动 | 编译 `PoorMilk/ZWRT@next`，发布 Release（保留 6 个）与 Pages |
 | `sync.yml` | Sync ZWRT | 每天 16:00 UTC（00:00 北京）+ 手动 | 把 `fxfall/ZWRT@next` 同步到本 fork 的 `next` |
-| `poll-upstream.yml` | Poll Upstream ZWRT Updates | 每小时 :17 | `next` 有新提交时自动触发 `firmware.yml` |
+| `poll-upstream.yml` | Poll Upstream ZWRT Updates | 每小时 :17 | `next` 有新提交时自动触发 `firmware.yml`（只改 `ci/`、`.github/` 的提交会跳过） |
 | `toolchain.yml` | ZWRT Toolchain Cache | 每周日 02:00 UTC + 手动 | 预热预编译工具链缓存（Release `toolchain-cache`） |
-| `docker-env.yml` | ZWRT Build Env | `ci/docker/**` 变更 + 每月 1 日 + 手动 | 构建并推送 ghcr.io 构建镜像 |
+| `docker-env.yml` | ZWRT Build Env | `ci/docker/**` 变更 + 每月 1 日 + 手动 | 构建并推送 ghcr.io 构建镜像（需先在 GitHub 网页把 `zwrt-build-env` 包关联到本仓库，否则推送会被拒；镜像已存在，不影响固件编译） |
 
 ## 发布规则
 
