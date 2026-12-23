@@ -157,7 +157,7 @@ jobs:
           [ -n "$NO_CACHE" ] || NO_CACHE="false"
           # tag 用北京时间（与其它仓库的 WRT_DATE 规则一致）
           BUILD_DATE="$(TZ=UTC-8 date +%Y%m%d-%H%M)"
-          TAG="${TARGET}-${BUILD_DATE}"
+          TAG="zwrt-${TARGET}-${BUILD_DATE}"
           {
             echo "target=${TARGET}"
             echo "publish_release=${PUBLISH_RELEASE}"
