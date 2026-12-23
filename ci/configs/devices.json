@@ -1,0 +1,35 @@
+{
+  "maintainer_device": "zte_f7005mv3",
+  "devices": [
+    {
+      "slug": "zte_f7005mv3",
+      "name": "ZTE ZXHN F7005MV3",
+      "category": "pon-nowifi",
+      "group": "pon-nowifi",
+      "wifi": false,
+      "has_sysupgrade": true,
+      "tested_by_maintainer": true,
+      "note": "维护者自持并实测（ZX279133，16M kernel + 233M UBI）"
+    },
+    {
+      "slug": "zte_f7005tv3",
+      "name": "ZTE ZXHN F7005TV3 (中国电信无 Wi-Fi)",
+      "category": "pon-nowifi",
+      "group": "pon-nowifi",
+      "wifi": false,
+      "has_sysupgrade": true,
+      "tested_by_maintainer": false,
+      "note": "未实测（SecBoot 16M kernel + 216M UBI，保留 4M parameter tags）"
+    },
+    {
+      "slug": "star_sg350h",
+      "name": "STAR SG350H (兼容 SG351 / SG350 v1.1)",
+      "category": "pon-nowifi",
+      "group": "pon-nowifi",
+      "wifi": false,
+      "has_sysupgrade": true,
+      "tested_by_maintainer": false,
+      "note": "未实测（zxboot 32M FIT + 211M UBI）"
+    }
+  ]
+}

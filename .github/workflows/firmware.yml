@@ -1,0 +1,899 @@
+name: ZWRT Firmware
+
+on:
+  schedule:
+    # 每周四 18:00 UTC = 周五 02:00 北京时间（与 360T7 / NW874 / IPQ60XX / RTL9617C 的定时错开）
+    - cron: '0 18 * * 4'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Target device or batch group (default: all — 三款机型一次编完)"
+        type: choice
+        default: "all"
+        options:
+          - zte_f7005mv3
+          - zte_f7005tv3
+          - star_sg350h
+          - pon-nowifi
+          - all
+      zwrt_ref:
+        description: "PoorMilk/ZWRT branch, tag, or commit SHA"
+        type: string
+        default: "next"
+      publish_release:
+        description: "Publish firmware images to GitHub Releases"
+        type: boolean
+        default: true
+      publish_apk_repo:
+        description: "Compile ci/configs/optional-packages.config (=m) and publish online APK repo to GitHub Pages"
+        type: boolean
+        default: true
+      build_imagebuilder:
+        description: "Also build OpenWrt ImageBuilder (adds ~1-2 min per job)"
+        type: boolean
+        default: false
+      no_cache:
+        description: "Clean build: skip restoring & overwriting all caches (toolchain, feeds, dl, ccache, go)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: build-firmware-${{ inputs.target || 'all' }}
+  cancel-in-progress: false
+
+env:
+  GH_REPO: ${{ github.repository }}
+  BUILD_IMAGE: ghcr.io/poormilk/zwrt-build-env:ubuntu24.04
+  ZWRT_REPO: https://github.com/PoorMilk/ZWRT.git
+  ZWRT_DIR: /workdir/zwrt
+  PAGES_URL: https://poormilk.github.io/ZWRT
+  # Note: OpenWrt rules.mk exports CCACHE_NOCOMPRESS=true; actions/cache already compresses with zstd.
+  CCACHE_SLOPPINESS: file_macro,locale,time_macros,pch_defines
+  CCACHE_COMPILERCHECK: content
+  CCACHE_MAXSIZE: "2G"
+  CCACHE_BASEDIR: /workdir/zwrt
+
+jobs:
+  plan:
+    name: Plan Matrix & Resolve Upstream
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      target: ${{ steps.plan.outputs.target }}
+      publish_release: ${{ steps.plan.outputs.publish_release }}
+      publish_apk_repo: ${{ steps.plan.outputs.publish_apk_repo }}
+      no_cache: ${{ steps.plan.outputs.no_cache }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      deploy_pages: ${{ steps.matrix.outputs.deploy_pages }}
+      multi_job: ${{ steps.matrix.outputs.multi_job }}
+      job_count: ${{ steps.matrix.outputs.job_count }}
+      zwrt_sha: ${{ steps.meta.outputs.zwrt_sha }}
+      zwrt_short_sha: ${{ steps.meta.outputs.zwrt_short_sha }}
+      kernel_version: ${{ steps.meta.outputs.kernel_version }}
+      kernel_hash: ${{ steps.meta.outputs.kernel_hash }}
+      feeds_hash: ${{ steps.meta.outputs.feeds_hash }}
+      feeds_pinned: ${{ steps.meta.outputs.feeds_pinned }}
+      external_pkgs_lock: ${{ steps.ext-pkgs.outputs.external_pkgs_lock }}
+      external_pkgs_hash: ${{ steps.ext-pkgs.outputs.external_pkgs_hash }}
+      toolchain_key: ${{ steps.meta.outputs.toolchain_key }}
+      toolchain_exists: ${{ steps.tc-check.outputs.exists }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+
+    steps:
+      - name: Checkout ZWRT
+        uses: actions/checkout@v4
+
+      - name: Resolve inputs & build matrix
+        id: matrix
+        run: |
+          TARGET="${{ inputs.target || 'all' }}"
+          PUBLISH_APK_REPO="${{ inputs.publish_apk_repo }}"
+          [ -n "$PUBLISH_APK_REPO" ] || PUBLISH_APK_REPO="true"
+          BUILD_IB="${{ inputs.build_imagebuilder || false }}"
+
+          python3 ci/scripts/plan-matrix.py \
+            --devices ci/configs/devices.json \
+            --target "$TARGET" \
+            --wifi-driver none \
+            --publish-apk-repo "$PUBLISH_APK_REPO" \
+            --build-ib "$BUILD_IB"
+
+      - name: Shallow clone PoorMilk/ZWRT to pin exact commit SHA
+        env:
+          ZWRT_REF: ${{ inputs.zwrt_ref || 'next' }}
+        run: |
+          sudo mkdir -p /workdir
+          sudo chown "$(id -u):$(id -g)" /workdir
+          git clone --depth=1 --branch "$ZWRT_REF" "$ZWRT_REPO" "$ZWRT_DIR" || {
+            git clone --depth=1 "$ZWRT_REPO" "$ZWRT_DIR"
+            git -C "$ZWRT_DIR" fetch --depth=1 origin "$ZWRT_REF"
+            git -C "$ZWRT_DIR" checkout FETCH_HEAD
+          }
+
+      - name: Compute shared cache keys
+        id: meta
+        run: bash ci/scripts/compute-keys.sh "$ZWRT_DIR" ci/configs/zte_f7005mv3.config
+
+      - name: Resolve external package repositories
+        id: ext-pkgs
+        run: bash ci/scripts/sync-external-packages.sh resolve ci/configs/external-packages.conf
+
+      - name: Check prebuilt toolchain cache availability
+        id: tc-check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOOLCHAIN_KEY: ${{ steps.meta.outputs.toolchain_key }}
+          NO_CACHE: ${{ inputs.no_cache || false }}
+        run: |
+          if [ "$NO_CACHE" = "true" ]; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "[NO-CACHE] Skipping prebuilt toolchain cache — ensure-toolchain will build a fresh toolchain from scratch."
+            exit 0
+          fi
+          ASSET="toolchain-${TOOLCHAIN_KEY}.tar.zst"
+          if gh release view toolchain-cache -R "$GH_REPO" --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq "$ASSET"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "[HIT] Prebuilt toolchain ${ASSET} is available in release toolchain-cache."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "[MISS] ${ASSET} not found — ensure-toolchain job will build it once before matrix fan-out."
+          fi
+
+      - name: Finalize plan outputs
+        id: plan
+        run: |
+          TARGET="${{ inputs.target || 'all' }}"
+          PUBLISH_RELEASE="${{ inputs.publish_release }}"
+          [ -n "$PUBLISH_RELEASE" ] || PUBLISH_RELEASE="true"
+          PUBLISH_APK_REPO="${{ inputs.publish_apk_repo }}"
+          [ -n "$PUBLISH_APK_REPO" ] || PUBLISH_APK_REPO="true"
+          NO_CACHE="${{ inputs.no_cache }}"
+          [ -n "$NO_CACHE" ] || NO_CACHE="false"
+          # tag 用北京时间（与其它仓库的 WRT_DATE 规则一致）
+          BUILD_DATE="$(TZ=UTC-8 date +%Y%m%d-%H%M)"
+          TAG="${TARGET}-${BUILD_DATE}"
+          {
+            echo "target=${TARGET}"
+            echo "publish_release=${PUBLISH_RELEASE}"
+            echo "publish_apk_repo=${PUBLISH_APK_REPO}"
+            echo "no_cache=${NO_CACHE}"
+            echo "release_tag=${TAG}"
+          } >> "$GITHUB_OUTPUT"
+
+  ensure-toolchain:
+    name: Build Missing Toolchain Cache (once)
+    needs: plan
+    if: needs.plan.outputs.toolchain_exists != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout ZWRT
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare build environment (free disk + pull Docker image)
+        run: bash ci/scripts/prepare-build-env.sh
+
+      - name: Fetch pinned PoorMilk/ZWRT
+        env:
+          ZWRT_SHA: ${{ needs.plan.outputs.zwrt_sha }}
+        run: |
+          sudo mkdir -p /workdir
+          sudo chown "$(id -u):$(id -g)" /workdir
+          git init "$ZWRT_DIR"
+          git -C "$ZWRT_DIR" remote add origin "$ZWRT_REPO"
+          git -C "$ZWRT_DIR" fetch --depth=1 origin "$ZWRT_SHA"
+          git -C "$ZWRT_DIR" checkout FETCH_HEAD
+
+      - name: Restore dl/ cache
+        if: needs.plan.outputs.no_cache != 'true'
+        id: dl-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /workdir/zwrt/dl
+          key: dl-toolchain-${{ needs.plan.outputs.toolchain_key }}
+          restore-keys: |
+            dl-toolchain-
+            dl-
+
+      - name: Configure and download tools + toolchain sources
+        id: dl-ready
+        run: |
+          cp ci/configs/zte_f7005mv3.config "$ZWRT_DIR/.config"
+          bash ci/scripts/run-in-env.sh '
+            make defconfig
+            make prereq
+            make tools/download toolchain/download -j$(($(nproc) * 2))
+            SMALL_FILES="$(find dl -maxdepth 2 -type f -size -1024c ! -path "dl/go-mod-cache/*" 2>/dev/null || true)"
+            if [ -n "$SMALL_FILES" ]; then
+              echo "[WARN] Removing suspicious <1KiB files in dl/ and retrying download:"
+              printf "%s\n" "$SMALL_FILES" | xargs -r ls -l
+              printf "%s\n" "$SMALL_FILES" | xargs -r rm -f
+              make tools/download toolchain/download -j$(($(nproc) * 2))
+            fi
+          '
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Save dl/ cache
+        if: always() && needs.plan.outputs.no_cache != 'true' && steps.dl-ready.outputs.ready == 'true' && steps.dl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /workdir/zwrt/dl
+            !/workdir/zwrt/dl/go-mod-cache
+          key: dl-toolchain-${{ needs.plan.outputs.toolchain_key }}
+
+      - name: Compile tools + toolchain
+        run: |
+          if [ "${{ needs.plan.outputs.no_cache }}" = "true" ]; then
+            export CCACHE_DISABLE=1
+          else
+            unset CCACHE_DISABLE
+          fi
+          bash ci/scripts/run-in-env.sh '
+            make tools/install -j$(($(nproc) + 1)) || make tools/install -j1 V=s
+            make toolchain/install -j$(($(nproc) + 1)) || make toolchain/install -j1 V=s
+          '
+
+      - name: Pack toolchain tarball
+        env:
+          TOOLCHAIN_KEY: ${{ needs.plan.outputs.toolchain_key }}
+        run: |
+          ASSET="toolchain-${TOOLCHAIN_KEY}.tar.zst"
+          TARBALL="/tmp/${ASSET}"
+          bash ci/scripts/run-in-env.sh "bash '${GITHUB_WORKSPACE}/ci/scripts/toolchain-cache.sh' pack '${ZWRT_DIR}' '${TARBALL}'"
+
+      - name: Upload fresh toolchain artifact (no_cache mode)
+        if: needs.plan.outputs.no_cache == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: toolchain-fresh
+          path: /tmp/toolchain-${{ needs.plan.outputs.toolchain_key }}.tar.zst
+          retention-days: 1
+
+      - name: Upload toolchain cache to GitHub Release
+        if: needs.plan.outputs.no_cache != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOOLCHAIN_KEY: ${{ needs.plan.outputs.toolchain_key }}
+        run: |
+          ASSET="toolchain-${TOOLCHAIN_KEY}.tar.zst"
+          TARBALL="/tmp/${ASSET}"
+
+          if ! gh release view toolchain-cache -R "$GH_REPO" >/dev/null 2>&1; then
+            gh release create toolchain-cache \
+              -R "$GH_REPO" \
+              --target "${{ github.ref_name }}" \
+              --prerelease \
+              --title "Prebuilt Toolchain Cache" \
+              --notes "Automated tools & toolchain cache for ZWRT (ZX279133, Ubuntu 24.04 x86_64)."
+          fi
+          gh release upload toolchain-cache "$TARBALL" -R "$GH_REPO" --clobber
+          rm -f "$TARBALL"
+
+          mapfile -t OLD_ASSETS < <(
+            gh release view toolchain-cache -R "$GH_REPO" --json assets \
+              --jq '.assets | map(select(.name | startswith("toolchain-tc-ubuntu2404-x86_64-"))) | sort_by(.updatedAt) | reverse | .[2:] | .[].name'
+          )
+          for old in "${OLD_ASSETS[@]}"; do
+            [ -n "$old" ] || continue
+            gh release delete-asset toolchain-cache "$old" -R "$GH_REPO" -y || true
+          done
+
+  build:
+    name: Build ${{ matrix.label }}
+    needs: [plan, ensure-toolchain]
+    if: always() && needs.plan.result == 'success' && (needs.ensure-toolchain.result == 'success' || needs.ensure-toolchain.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+
+    steps:
+      - name: Checkout ZWRT
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare build environment (free disk + pull Docker image)
+        run: bash ci/scripts/prepare-build-env.sh
+
+      - name: Fetch pinned PoorMilk/ZWRT
+        env:
+          ZWRT_SHA: ${{ needs.plan.outputs.zwrt_sha }}
+        run: |
+          sudo mkdir -p /workdir
+          sudo chown "$(id -u):$(id -g)" /workdir
+          git init "$ZWRT_DIR"
+          git -C "$ZWRT_DIR" remote add origin "$ZWRT_REPO"
+          git -C "$ZWRT_DIR" fetch --depth=1 origin "$ZWRT_SHA"
+          git -C "$ZWRT_DIR" checkout FETCH_HEAD
+
+      - name: Trim unused device packages
+        run: python3 ci/scripts/trim-device-packages.py "$ZWRT_DIR"
+
+      - name: Sync external OpenWrt packages
+        env:
+          EXTERNAL_PKGS_LOCK: ${{ needs.plan.outputs.external_pkgs_lock }}
+        run: |
+          bash ci/scripts/sync-external-packages.sh install \
+            "$ZWRT_DIR" \
+            ci/configs/external-packages.conf \
+            "$EXTERNAL_PKGS_LOCK"
+
+      - name: Generate effective .config for ${{ matrix.id }}
+        id: cfg
+        env:
+          KERNEL_CFG: ${{ matrix.kernel_config }}
+        run: |
+          CFG_FILE="/tmp/${{ matrix.id }}.effective.config"
+          bash ci/scripts/gen-config.sh \
+            --mode "${{ matrix.mode }}" \
+            --profiles "${{ matrix.profiles }}" \
+            --openwrt-profiles "${{ matrix.openwrt_profiles || matrix.profiles }}" \
+            --wifi "${{ matrix.wifi }}" \
+            --apk-repo "${{ matrix.apk_repo }}" \
+            --build-ib "${{ matrix.build_ib }}" \
+            --out "$CFG_FILE"
+          if [ -n "$KERNEL_CFG" ]; then
+            if [ ! -f "$KERNEL_CFG" ]; then
+              echo "ERROR: Missing kernel_config file: ${KERNEL_CFG}" >&2
+              exit 1
+            fi
+            CFG_HASH="$(cat "$CFG_FILE" "$KERNEL_CFG" | sha256sum | cut -c1-16)"
+          else
+            CFG_HASH="$(sha256sum "$CFG_FILE" | cut -c1-16)"
+          fi
+          echo "config_file=${CFG_FILE}" >> "$GITHUB_OUTPUT"
+          echo "config_hash=${CFG_HASH}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore feeds/ cache
+        if: needs.plan.outputs.no_cache != 'true'
+        id: feeds-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /workdir/zwrt/feeds
+          key: ${{ needs.plan.outputs.feeds_pinned == 'true' && format('feeds-pinned-{0}', needs.plan.outputs.feeds_hash) || format('feeds-float-{0}-{1}', needs.plan.outputs.feeds_hash, github.run_id) }}
+          restore-keys: ${{ needs.plan.outputs.feeds_pinned == 'true' && format('feeds-pinned-{0}', needs.plan.outputs.feeds_hash) || format('feeds-float-{0}-', needs.plan.outputs.feeds_hash) }}
+
+      - name: Update and install feeds
+        id: feeds-ready
+        run: |
+          if [ "${{ needs.plan.outputs.no_cache }}" != "true" ] \
+             && [ "${{ needs.plan.outputs.feeds_pinned }}" = "true" ] \
+             && [ "${{ steps.feeds-cache.outputs.cache-hit }}" = "true" ]; then
+            echo "[OK] feeds/ restored from pinned cache (hash=${{ needs.plan.outputs.feeds_hash }}); skipping feeds update."
+            bash ci/scripts/run-in-env.sh './scripts/feeds install -a'
+          else
+            if [ "${{ needs.plan.outputs.feeds_pinned }}" != "true" ]; then
+              echo "[INFO] feeds.conf.default contains floating ref(s); running incremental feeds update -a."
+            fi
+            bash ci/scripts/run-in-env.sh '
+              ./scripts/feeds update -a
+              ./scripts/feeds install -a
+            '
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Trim LuCI collection metapackages
+        run: python3 ci/scripts/trim-luci-collections.py "$ZWRT_DIR"
+
+      - name: Save feeds/ cache
+        if: needs.plan.outputs.no_cache != 'true' && steps.feeds-ready.outputs.ready == 'true' && steps.feeds-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /workdir/zwrt/feeds
+          key: ${{ needs.plan.outputs.feeds_pinned == 'true' && format('feeds-pinned-{0}', needs.plan.outputs.feeds_hash) || format('feeds-float-{0}-{1}', needs.plan.outputs.feeds_hash, github.run_id) }}
+
+      - name: Restore dl/ source cache
+        if: needs.plan.outputs.no_cache != 'true'
+        id: dl-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /workdir/zwrt/dl
+          key: dl-${{ matrix.cache_scope }}-${{ steps.cfg.outputs.config_hash }}-${{ needs.plan.outputs.feeds_hash }}-${{ needs.plan.outputs.external_pkgs_hash }}-${{ needs.plan.outputs.kernel_hash }}
+          restore-keys: |
+            dl-${{ matrix.cache_scope }}-
+            dl-pon-nowifi-
+            dl-zte_f7005mv3-
+            dl-toolchain-
+            dl-
+
+      - name: Restore ccache
+        if: needs.plan.outputs.no_cache != 'true'
+        id: ccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: /workdir/zwrt/.ccache
+          key: ccache-${{ matrix.cache_scope }}-${{ needs.plan.outputs.toolchain_key }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ matrix.cache_scope }}-${{ needs.plan.outputs.toolchain_key }}-
+            ccache-pon-nowifi-${{ needs.plan.outputs.toolchain_key }}-
+            ccache-zte_f7005mv3-${{ needs.plan.outputs.toolchain_key }}-
+
+      - name: Restore Go build & module cache
+        if: needs.plan.outputs.no_cache != 'true'
+        id: go-cache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /workdir/zwrt/tmp/go-build
+            /workdir/zwrt/dl/go-mod-cache
+          key: gocache-${{ matrix.cache_scope }}-${{ needs.plan.outputs.feeds_hash }}-${{ github.run_id }}
+          restore-keys: |
+            gocache-${{ matrix.cache_scope }}-${{ needs.plan.outputs.feeds_hash }}-
+            gocache-pon-nowifi-${{ needs.plan.outputs.feeds_hash }}-
+            gocache-zte_f7005mv3-${{ needs.plan.outputs.feeds_hash }}-
+            gocache-
+
+      - name: Download fresh toolchain artifact (no_cache mode)
+        if: needs.plan.outputs.no_cache == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: toolchain-fresh
+          path: /tmp
+
+      - name: Download & restore prebuilt toolchain cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOOLCHAIN_KEY: ${{ needs.plan.outputs.toolchain_key }}
+          NO_CACHE: ${{ needs.plan.outputs.no_cache }}
+        run: |
+          ASSET="toolchain-${TOOLCHAIN_KEY}.tar.zst"
+          if [ "$NO_CACHE" != "true" ]; then
+            echo "Downloading ${ASSET} from release toolchain-cache..."
+            gh release download toolchain-cache -R "$GH_REPO" -p "$ASSET" -D /tmp --clobber
+          else
+            echo "[NO-CACHE] Restoring freshly built ${ASSET} from current workflow run..."
+          fi
+          bash ci/scripts/toolchain-cache.sh restore "$ZWRT_DIR" "/tmp/${ASSET}"
+          rm -f "/tmp/${ASSET}"
+
+      - name: Configure persistent APK signing key
+        env:
+          APK_SIGNING_KEY: ${{ secrets.APK_SIGNING_KEY }}
+        run: |
+          if [ -n "$APK_SIGNING_KEY" ]; then
+            printf '%s\n' "$APK_SIGNING_KEY" > "$ZWRT_DIR/private-key.pem"
+            chmod 600 "$ZWRT_DIR/private-key.pem"
+            openssl ec -in "$ZWRT_DIR/private-key.pem" -pubout -out "$ZWRT_DIR/public-key.pem"
+            echo "[OK] Installed persistent APK signing key (private-key.pem + public-key.pem)."
+          else
+            echo "[WARN] APK_SIGNING_KEY secret not set; OpenWrt will generate an ephemeral key."
+          fi
+
+      - name: Configure .config, pre-installed APK feed & touch toolchain stamps
+        env:
+          CFG_FILE: ${{ steps.cfg.outputs.config_file }}
+          KERNEL_CFG: ${{ matrix.kernel_config }}
+          WIFI_MODE: ${{ matrix.wifi }}
+          APK_REPO: ${{ matrix.apk_repo }}
+        run: |
+          rm -f "$ZWRT_DIR/env/kernel-config"
+          if [ "$APK_REPO" != "true" ]; then
+            PROBE_PROFILE="zte_f7005mv3"
+            PROBE_MODE="single"
+            if [ -f "ci/configs/optional-packages.config" ]; then
+              bash ci/scripts/gen-config.sh \
+                --mode "$PROBE_MODE" \
+                --profiles "$PROBE_PROFILE" \
+                --wifi none \
+                --apk-repo true \
+                --build-ib false \
+                --out /tmp/apk-probe.config
+            else
+              cp "$CFG_FILE" /tmp/apk-probe.config
+            fi
+            cp /tmp/apk-probe.config "$ZWRT_DIR/.config"
+            bash ci/scripts/run-in-env.sh 'make defconfig'
+            python3 ci/scripts/gen-apk-repo-list.py \
+              --zwrt-dir "$ZWRT_DIR" \
+              --base-url "$PAGES_URL" \
+              --wifi "$WIFI_MODE"
+            rm -f /tmp/apk-probe.config
+          fi
+
+          cp "$CFG_FILE" "$ZWRT_DIR/.config"
+          if [ -n "$KERNEL_CFG" ]; then
+            mkdir -p "$ZWRT_DIR/env"
+            cp "$KERNEL_CFG" "$ZWRT_DIR/env/kernel-config"
+            echo "[OK] Installed custom kernel config override: ${KERNEL_CFG} -> ${ZWRT_DIR}/env/kernel-config"
+          fi
+          bash ci/scripts/run-in-env.sh "
+            make defconfig
+            make prereq
+            bash '${GITHUB_WORKSPACE}/ci/scripts/toolchain-cache.sh' touch '${ZWRT_DIR}'
+
+            if [ '${WIFI_MODE}' = 'mt76' ]; then
+              grep -q '^CONFIG_PACKAGE_kmod-mt7915e=y' .config
+              grep -q '^CONFIG_PACKAGE_kmod-mt7916-firmware=y' .config
+              grep -q '^CONFIG_PACKAGE_zte-wlan-caldata=y' .config
+              echo '[OK] Verified open-source mt76 Wi-Fi driver selection.'
+            fi
+          "
+
+          if [ "$APK_REPO" = "true" ]; then
+            python3 ci/scripts/gen-apk-repo-list.py \
+              --zwrt-dir "$ZWRT_DIR" \
+              --base-url "$PAGES_URL" \
+              --wifi "$WIFI_MODE"
+          fi
+
+      - name: Download package sources
+        id: dl-ready
+        run: |
+          bash ci/scripts/run-in-env.sh '
+            make download -j$(($(nproc) * 2))
+            SMALL_FILES="$(find dl -maxdepth 2 -type f -size -1024c ! -path "dl/go-mod-cache/*" 2>/dev/null || true)"
+            if [ -n "$SMALL_FILES" ]; then
+              echo "[WARN] Removing suspicious <1KiB files in dl/ and retrying download:"
+              printf "%s\n" "$SMALL_FILES" | xargs -r ls -l
+              printf "%s\n" "$SMALL_FILES" | xargs -r rm -f
+              make download -j$(($(nproc) * 2))
+            fi
+          '
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Save dl/ source cache
+        if: needs.plan.outputs.no_cache != 'true' && steps.dl-ready.outputs.ready == 'true' && steps.dl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /workdir/zwrt/dl
+            !/workdir/zwrt/dl/go-mod-cache
+          key: dl-${{ matrix.cache_scope }}-${{ steps.cfg.outputs.config_hash }}-${{ needs.plan.outputs.feeds_hash }}-${{ needs.plan.outputs.external_pkgs_hash }}-${{ needs.plan.outputs.kernel_hash }}
+
+      - name: Compile firmware
+        run: |
+          if [ "${{ needs.plan.outputs.no_cache }}" = "true" ]; then
+            export CCACHE_DISABLE=1
+          else
+            unset CCACHE_DISABLE
+          fi
+          echo "=== Building ${{ matrix.id }} (${{ matrix.profiles }}, wifi=${{ matrix.wifi }}, docker=${USE_DOCKER}, no_cache=${{ needs.plan.outputs.no_cache }}) ==="
+          bash ci/scripts/run-in-env.sh '
+            if [ -z "${CCACHE_DISABLE+x}" ] && [ -x "$ZWRT_DIR/staging_dir/host/bin/ccache" ]; then
+              CCACHE_DIR="$ZWRT_DIR/.ccache" "$ZWRT_DIR/staging_dir/host/bin/ccache" -z || true
+            fi
+            make -j$(($(nproc) + 1)) || make -j1 V=s
+          '
+
+      - name: Verify custom kernel config overrides
+        if: matrix.kernel_config != ''
+        run: |
+          KCFG="$(find "$ZWRT_DIR/build_dir" -maxdepth 4 -path '*/linux-zte_zx279133/linux-*/.config' | head -n1)"
+          if [ -z "$KCFG" ] || [ ! -f "$KCFG" ]; then
+            echo "ERROR: Could not locate compiled Linux .config under $ZWRT_DIR/build_dir" >&2
+            exit 1
+          fi
+          echo "=== Verifying kernel .config ($KCFG) ==="
+          FAILED=0
+          for expected in \
+            "# CONFIG_UNMAP_KERNEL_AT_EL0 is not set" \
+            "# CONFIG_ARM64_SW_TTBR0_PAN is not set" \
+            "# CONFIG_MITIGATE_SPECTRE_BRANCH_HISTORY is not set" \
+            "# CONFIG_NUMA is not set" \
+            "CONFIG_NR_CPUS=2"; do
+            if ! grep -Fxq "$expected" "$KCFG"; then
+              echo "[FAIL] Missing expected kernel config: $expected" >&2
+              FAILED=1
+            else
+              echo "[OK] $expected"
+            fi
+          done
+          if [ "$FAILED" -ne 0 ]; then
+            grep -E "UNMAP_KERNEL_AT_EL0|SW_TTBR0_PAN|MITIGATE_SPECTRE_BRANCH_HISTORY|NUMA|NR_CPUS" "$KCFG" || true
+            exit 1
+          fi
+
+      - name: Print ccache stats & prepare for saving
+        id: ccache-prep
+        if: always() && needs.plan.outputs.no_cache != 'true'
+        run: |
+          mkdir -p "$ZWRT_DIR/.ccache"
+          if [ -x "$ZWRT_DIR/staging_dir/host/bin/ccache" ]; then
+            bash ci/scripts/run-in-env.sh '
+              CCACHE_DIR="$ZWRT_DIR/.ccache" "$ZWRT_DIR/staging_dir/host/bin/ccache" -s || true
+            '
+          fi
+          CCACHE_KB="$(du -sk "$ZWRT_DIR/.ccache" | awk '{print $1}')"
+          if [ "$CCACHE_KB" -ge 1024 ]; then
+            echo "has_cache=true" >> "$GITHUB_OUTPUT"
+            du -sh "$ZWRT_DIR/.ccache"
+          else
+            echo "has_cache=false" >> "$GITHUB_OUTPUT"
+            echo "[WARN] $ZWRT_DIR/.ccache is only ${CCACHE_KB} KiB (<1 MiB); skipping cache save to avoid overwriting warm ccache."
+          fi
+
+      - name: Save ccache (always, preserves progress even on failure)
+        if: always() && needs.plan.outputs.no_cache != 'true' && steps.ccache-prep.outputs.has_cache == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /workdir/zwrt/.ccache
+          key: ccache-${{ matrix.cache_scope }}-${{ needs.plan.outputs.toolchain_key }}-${{ github.run_id }}
+
+      - name: Prepare Go build & module cache for saving
+        id: go-cache-prep
+        if: always() && needs.plan.outputs.no_cache != 'true'
+        run: |
+          GO_BUILD_DIR="/workdir/zwrt/tmp/go-build"
+          GO_MOD_DIR="/workdir/zwrt/dl/go-mod-cache"
+          mkdir -p "$GO_BUILD_DIR" "$GO_MOD_DIR"
+          chmod -R u+w "$GO_MOD_DIR" 2>/dev/null || true
+
+          GO_BUILD_MB="$(du -sm "$GO_BUILD_DIR" | awk '{print $1}')"
+          if [ "$GO_BUILD_MB" -gt 1536 ]; then
+            echo "Trimming go-build cache (${GO_BUILD_MB} MiB > 1536 MiB -> target 1280 MiB via LRU)..."
+            python3 - "$GO_BUILD_DIR" 1280 <<'PY'
+          import os, sys
+          root = sys.argv[1]
+          target_bytes = int(sys.argv[2]) * 1024 * 1024
+          entries = []
+          total = 0
+          for dirpath, _, filenames in os.walk(root):
+              for fn in filenames:
+                  p = os.path.join(dirpath, fn)
+                  try:
+                      st = os.stat(p)
+                  except OSError:
+                      continue
+                  entries.append((st.st_mtime, st.st_size, p))
+                  total += st.st_size
+          entries.sort(key=lambda x: x[0])
+          removed = 0
+          for _, sz, p in entries:
+              if total <= target_bytes:
+                  break
+              try:
+                  os.remove(p)
+                  total -= sz
+                  removed += 1
+              except OSError:
+                  pass
+          print(f"Removed {removed} oldest go-build cache files; remaining ~{total // (1024 * 1024)} MiB.")
+          PY
+          fi
+
+          if [ -n "$(find "$GO_BUILD_DIR" "$GO_MOD_DIR" -type f -print -quit 2>/dev/null)" ]; then
+            echo "has_cache=true" >> "$GITHUB_OUTPUT"
+            du -sh "$GO_BUILD_DIR" "$GO_MOD_DIR"
+          else
+            echo "has_cache=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save Go build & module cache (always)
+        if: always() && needs.plan.outputs.no_cache != 'true' && steps.go-cache-prep.outputs.has_cache == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /workdir/zwrt/tmp/go-build
+            /workdir/zwrt/dl/go-mod-cache
+          key: gocache-${{ matrix.cache_scope }}-${{ needs.plan.outputs.feeds_hash }}-${{ github.run_id }}
+
+      - name: Verify pre-configured APK feed & pack raw APK repository for GitHub Pages deployment
+        if: matrix.apk_repo == true
+        run: |
+          python3 ci/scripts/gen-apk-repo-list.py \
+            --zwrt-dir "$ZWRT_DIR" \
+            --base-url "$PAGES_URL" \
+            --wifi "${{ matrix.wifi }}" \
+            --verify "$ZWRT_DIR/files/etc/apk/repositories.d/zwrt.list" || true
+          mkdir -p /tmp/apk-repo-upload
+          ITEMS=()
+          [ -d "$ZWRT_DIR/bin/targets/zte/zx279133/packages" ] && ITEMS+=("bin/targets/zte/zx279133/packages")
+          [ -d "$ZWRT_DIR/bin/packages/aarch64_cortex-a53" ] && ITEMS+=("bin/packages/aarch64_cortex-a53")
+          [ -f "$ZWRT_DIR/public-key.pem" ] && ITEMS+=("public-key.pem")
+          if [ ${#ITEMS[@]} -eq 0 ]; then
+            echo "ERROR: No APK repository directories found under $ZWRT_DIR" >&2
+            exit 1
+          fi
+          tar -C "$ZWRT_DIR" -cf /tmp/apk-repo-upload/apk-repo-raw.tar "${ITEMS[@]}"
+          printf 'APK_SOURCE_JOB=%s\n' "${{ matrix.id }}" > /tmp/apk-repo-upload/apk-repo-meta.env
+          ls -lh /tmp/apk-repo-upload/
+
+      - name: Upload raw APK repository artifact
+        if: matrix.apk_repo == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-repo-raw
+          path: /tmp/apk-repo-upload/*
+          retention-days: 1
+
+      - name: Repackage per-device firmware bundles (.zip) & checksums
+        run: |
+          bash ci/scripts/collect-artifacts.sh \
+            "$ZWRT_DIR" \
+            "${GITHUB_WORKSPACE}/output" \
+            "${{ matrix.id }}" \
+            "${{ matrix.profiles }}" \
+            "${{ matrix.wifi }}" \
+            "${{ needs.plan.outputs.zwrt_sha }}" \
+            "${{ needs.plan.outputs.kernel_version }}"
+
+      - name: Upload firmware workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fw-${{ matrix.id }}
+          path: output/*
+          retention-days: 14
+
+      - name: Write job summary
+        run: |
+          {
+            echo "### Build Job Summary: \`${{ matrix.id }}\`"
+            echo "- **Label**: ${{ matrix.label }}"
+            echo "- **Profiles**: \`${{ matrix.profiles }}\`"
+            if [ -n "${{ matrix.kernel_config }}" ]; then
+              echo "- **Kernel Config**: \`${{ matrix.kernel_config }}\`"
+            fi
+            echo "- **Wi-Fi Driver**: \`${{ matrix.wifi }}\`"
+            echo "- **Upstream ZWRT**: \`${{ needs.plan.outputs.zwrt_short_sha }}\` (Linux \`${{ needs.plan.outputs.kernel_version }}\`)"
+            echo "- **Docker Build Env**: \`${USE_DOCKER:-false}\` (\`${BUILD_IMAGE}\`)"
+            echo "- **No-Cache Clean Build**: \`${{ needs.plan.outputs.no_cache }}\`"
+            echo "- **Feeds Pinned**: \`${{ needs.plan.outputs.feeds_pinned }}\` (Cache Hit: \`${{ steps.feeds-cache.outputs.cache-hit || 'false' }}\`)"
+            echo "- **External Packages Hash**: \`${{ needs.plan.outputs.external_pkgs_hash }}\`"
+            echo "- **Go Cache Restored**: \`${{ steps.go-cache-restore.outputs.cache-matched-key != '' }}\`"
+            echo "- **Staged Online APK Repo**: \`${{ matrix.apk_repo }}\`"
+            echo "- **Pre-configured System APK Feed**: \`${PAGES_URL}/\` (\`/etc/apk/repositories.d/zwrt.list\`)"
+            echo ""
+            echo "#### Output Files"
+            echo '```'
+            ls -lh output/
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [plan, build]
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.publish_release == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout ZWRT
+        uses: actions/checkout@v4
+
+      - name: Download all built firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: fw-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.release_tag }}
+          TARGET: ${{ needs.plan.outputs.target }}
+          KERNEL: ${{ needs.plan.outputs.kernel_version }}
+          ZWRT_SHA: ${{ needs.plan.outputs.zwrt_sha }}
+        run: |
+          # 只上架固件压缩包：sha256sums / buildinfo / manifest 一律不发
+          rm -f release-assets/*.sha256sums release-assets/sha256sums.txt
+          rm -rf release-assets/buildinfo
+          ls -lh release-assets/
+
+          # 标题用固定可读名，时间只放在 tag 里
+          case "$TARGET" in
+            zte_f7005mv3)         TITLE="F7005MV3 固件" ;;
+            zte_f7005tv3)         TITLE="F7005TV3 固件" ;;
+            star_sg350h)          TITLE="SG350H 固件" ;;
+            all|pon-nowifi)       TITLE="ZWRT 无 Wi-Fi 光猫固件" ;;
+            *)                    TITLE="ZWRT ${TARGET} 固件" ;;
+          esac
+
+          NOTES_FILE="/tmp/release-notes.md"
+          {
+            echo "${TITLE} · 内核 ${KERNEL}"
+            echo ""
+            echo "- 源码提交: https://github.com/${GH_REPO}/commit/${ZWRT_SHA}"
+            echo "- 刷机：TTL/TFTP 先引导 \`*initramfs.itb\`，进系统后 \`sysupgrade -n\` 刷 \`*sysupgrade.bin\`"
+            echo "- 默认 LAN 192.168.1.1 无密码；PON 与 LAN 口角色按机型板级定义"
+            echo "- 在线 APK 源: ${PAGES_URL}/"
+            echo "- 仅维护者自有设备经实机验证，其余为上游配置自动编译，刷前自行备份关键分区"
+          } > "$NOTES_FILE"
+
+          # 只有 all（三款齐全）才更新 latest，保证 releases/latest/download/<固定文件名> 永久可用
+          LATEST_FLAG="--latest=false"
+          if [ "$TARGET" = "all" ]; then
+            LATEST_FLAG="--latest"
+          fi
+
+          gh release create "$TAG" release-assets/*.zip \
+            -R "$GH_REPO" \
+            --target "${{ github.ref_name }}" \
+            --title "$TITLE" \
+            --notes-file "$NOTES_FILE" \
+            $LATEST_FLAG
+
+          # 最多保留 6 个固件 release，最旧的连 tag 一起清掉
+          # （toolchain-cache 是 --prerelease，必须排除，删了下次要重编 1 小时）
+          gh release list -R "$GH_REPO" --limit 100 --json tagName,createdAt,isPrerelease \
+            --jq 'map(select((.isPrerelease|not) and (.tagName!="toolchain-cache")))
+                  | sort_by(.createdAt) | reverse | .[6:] | .[].tagName' \
+          | while read -r old; do
+              [ -n "$old" ] || continue
+              echo "pruning ${old}"
+              gh release delete "$old" -R "$GH_REPO" --yes --cleanup-tag || true
+            done
+
+      - name: Cleanup old workflow runs
+        if: always() && needs.plan.result == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run list --repo "${{ github.repository }}" --limit 100 --json databaseId \
+            --jq '.[6:] | .[].databaseId' | while read -r run_id; do
+              [ -n "$run_id" ] && gh run delete "$run_id" --repo "${{ github.repository }}" || true
+            done
+
+  deploy-pages:
+    name: Build & Deploy GitHub Pages (Firmware Portal + APK Repo)
+    needs: [plan, build, publish-release]
+    if: >-
+      always()
+      && needs.plan.outputs.deploy_pages == 'true'
+      && needs.build.result == 'success'
+      && (needs.publish-release.result == 'success' || needs.publish-release.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout ZWRT
+        uses: actions/checkout@v4
+
+      - name: Download raw APK repository artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: apk-repo-raw
+          path: /tmp/apk-repo-download
+
+      - name: Stage GitHub Pages site (Releases + Commit SHA + Package Tree)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rm -rf /tmp/apk-raw /tmp/pages-site
+          mkdir -p /tmp/apk-raw
+          tar -C /tmp/apk-raw -xf /tmp/apk-repo-download/apk-repo-raw.tar
+          APK_SOURCE_JOB="${{ needs.plan.outputs.target }}"
+          if [ -f /tmp/apk-repo-download/apk-repo-meta.env ]; then
+            # shellcheck disable=SC1091
+            source /tmp/apk-repo-download/apk-repo-meta.env
+          fi
+          bash ci/scripts/stage-apk-repo.sh \
+            /tmp/apk-raw \
+            /tmp/pages-site \
+            "$PAGES_URL" \
+            "$APK_SOURCE_JOB" \
+            "${{ needs.plan.outputs.zwrt_sha }}" \
+            "${{ needs.plan.outputs.kernel_version }}"
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: /tmp/pages-site
+
+      - name: Deploy GitHub Pages site
+        id: deployment
+        uses: actions/deploy-pages@v4
