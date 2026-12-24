@@ -1,0 +1,5 @@
+#!/bin/sh
+# 固件唯一主题是 design：确保升级/覆盖配置后仍指向 design（30_luci-theme-design 之外再兜底一次）
+uci -q set luci.main.mediaurlbase='/luci-static/design'
+uci -q commit luci
+exit 0

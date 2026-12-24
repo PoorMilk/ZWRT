@@ -1,0 +1,186 @@
+name: Poll Upstream ZWRT Updates
+
+on:
+  schedule:
+    # 每小时检查一次 PoorMilk/ZWRT@next（at :17 避开整点高峰），有新提交就触发 firmware.yml
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Override target for this check (empty = repo var AUTO_BUILD_TARGET or 'all')"
+        type: string
+        default: "all"
+      force_trigger:
+        description: "Trigger build-firmware.yml even if this upstream commit was already built/polled"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: poll-upstream-zwrt
+  cancel-in-progress: false
+
+env:
+  GH_REPO: ${{ github.repository }}
+  ZWRT_REPO: https://github.com/PoorMilk/ZWRT.git
+  ZWRT_BRANCH: next
+
+jobs:
+  poll:
+    name: Check PoorMilk/ZWRT@next for New Commits
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Resolve upstream HEAD SHA & build parameters
+        id: upstream
+        run: |
+          TARGET="${{ inputs.target }}"
+          [ -n "$TARGET" ] || TARGET="${{ vars.AUTO_BUILD_TARGET }}"
+          [ -n "$TARGET" ] || TARGET="all"
+
+          UPSTREAM_SHA="$(git ls-remote "$ZWRT_REPO" "refs/heads/${ZWRT_BRANCH}" | awk 'NR==1 {print $1}')"
+          if ! printf '%s\n' "$UPSTREAM_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "ERROR: Failed to resolve valid 40-char SHA from ${ZWRT_REPO} (${ZWRT_BRANCH}): '${UPSTREAM_SHA}'" >&2
+            exit 1
+          fi
+          UPSTREAM_SHORT="${UPSTREAM_SHA:0:8}"
+
+          echo "Upstream ${ZWRT_REPO}@${ZWRT_BRANCH}: ${UPSTREAM_SHA}"
+          echo "Auto-build config: target=${TARGET}"
+
+          {
+            echo "sha=${UPSTREAM_SHA}"
+            echo "short_sha=${UPSTREAM_SHORT}"
+            echo "target=${TARGET}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check poll deduplication cache for this upstream SHA
+        id: poll-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/upstream-poll-state
+          key: upstream-poll-${{ steps.upstream.outputs.target }}-${{ steps.upstream.outputs.sha }}
+
+      - name: Decide whether to trigger firmware.yml
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+          TARGET: ${{ steps.upstream.outputs.target }}
+          CACHE_HIT: ${{ steps.poll-cache.outputs.cache-hit }}
+          FORCE_TRIGGER: ${{ inputs.force_trigger || false }}
+        run: |
+          ACTIVE_RUNS="$(gh api "repos/${GH_REPO}/actions/workflows/firmware.yml/runs?per_page=20" | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          active_statuses = {"queued", "in_progress", "waiting", "pending", "requested"}
+          runs = [r for r in data.get("workflow_runs", []) if r.get("status") in active_statuses]
+          for r in runs:
+              print(
+                  "[ACTIVE] run_id={} status={} event={} url={}".format(
+                      r.get("id"), r.get("status"), r.get("event"), r.get("html_url")
+                  ),
+                  file=sys.stderr,
+              )
+          print(len(runs))
+          ')"
+
+          MATCHED_TAG="$(gh api "repos/${GH_REPO}/releases?per_page=30" | python3 -c '
+          import json, re, sys
+          target = sys.argv[1]
+          full_sha = sys.argv[2].lower()
+          short_sha = full_sha[:8]
+          releases = json.load(sys.stdin)
+          for r in releases:
+              if r.get("draft"):
+                  continue
+              tag = r.get("tag_name") or ""
+              if tag == "toolchain-cache" or tag.startswith("toolchain-"):
+                  continue
+              if not (tag.startswith(f"{target}-") or tag.startswith("all-")):
+                  continue
+              body = (r.get("body") or "").lower()
+              if full_sha in body or re.search(rf"-{re.escape(short_sha)}$", tag.lower()):
+                  print(tag)
+                  break
+          ' "$TARGET" "$UPSTREAM_SHA")"
+
+          # 只改了 ci/ 或 .github/ 的提交（流水线自身维护）不触发固件编译
+          COMMIT_FILES="$(gh api "repos/${GH_REPO}/commits/${UPSTREAM_SHA}" --jq '.files[].filename' 2>/dev/null || true)"
+          NON_CI_FILE="$(printf '%s\n' "$COMMIT_FILES" | grep -vE '^(ci/|\.github/)' | head -n1 || true)"
+
+          SHOULD_TRIGGER="false"
+          REASON=""
+          if [ "$FORCE_TRIGGER" = "true" ]; then
+            SHOULD_TRIGGER="true"
+            REASON="force_trigger=true requested via workflow_dispatch"
+          elif [ "$ACTIVE_RUNS" -gt 0 ]; then
+            REASON="firmware.yml already has ${ACTIVE_RUNS} active run(s); deferring until it finishes"
+          elif [ -n "$COMMIT_FILES" ] && [ -z "$NON_CI_FILE" ]; then
+            REASON="Commit ${UPSTREAM_SHA:0:8} only touches ci/ or .github/ (pipeline-only change); skipping firmware build"
+          elif [ "$CACHE_HIT" = "true" ]; then
+            REASON="Commit ${UPSTREAM_SHA:0:8} was already triggered in a previous poll (dedup cache hit)"
+          elif [ -n "$MATCHED_TAG" ]; then
+            REASON="Release ${MATCHED_TAG} already exists for commit ${UPSTREAM_SHA:0:8}"
+          else
+            SHOULD_TRIGGER="true"
+            REASON="New upstream commit ${UPSTREAM_SHA:0:8} detected with no active build or existing release"
+          fi
+
+          echo "Decision: should_trigger=${SHOULD_TRIGGER} (${REASON})"
+          {
+            echo "should_trigger=${SHOULD_TRIGGER}"
+            echo "reason=${REASON}"
+            echo "matched_tag=${MATCHED_TAG}"
+            echo "active_runs=${ACTIVE_RUNS}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Trigger Build ZWRT Firmware workflow
+        id: dispatch
+        if: steps.decide.outputs.should_trigger == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+          TARGET: ${{ steps.upstream.outputs.target }}
+        run: |
+          TARGET_REF="${GITHUB_REF_NAME:-next}"
+          echo "Dispatching firmware.yml on ref=${TARGET_REF} for zwrt_ref=${UPSTREAM_SHA} (target=${TARGET})..."
+          gh workflow run firmware.yml \
+            -R "$GH_REPO" \
+            --ref "$TARGET_REF" \
+            -f target="$TARGET" \
+            -f zwrt_ref="$UPSTREAM_SHA" \
+            -f publish_release=true \
+            -f publish_apk_repo=true
+
+      - name: Prepare poll deduplication marker
+        if: steps.decide.outputs.should_trigger == 'true' && steps.dispatch.outcome == 'success' && steps.poll-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/upstream-poll-state
+          printf '%s\n' "${{ steps.upstream.outputs.sha }}" > /tmp/upstream-poll-state/sha.txt
+          date -u +%Y-%m-%dT%H:%M:%SZ > /tmp/upstream-poll-state/dispatched_at.txt
+
+      - name: Save poll deduplication cache
+        if: steps.decide.outputs.should_trigger == 'true' && steps.dispatch.outcome == 'success' && steps.poll-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/upstream-poll-state
+          key: upstream-poll-${{ steps.upstream.outputs.target }}-${{ steps.upstream.outputs.sha }}
+
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "### Poll Summary (\`PoorMilk/ZWRT@${ZWRT_BRANCH}\`)"
+            echo "- **Source Commit**: [\`${{ steps.upstream.outputs.short_sha }}\`](https://github.com/PoorMilk/ZWRT/commit/${{ steps.upstream.outputs.sha }})"
+            echo "- **Target**: \`${{ steps.upstream.outputs.target }}\`"
+            echo "- **Triggered Build**: \`${{ steps.decide.outputs.should_trigger }}\`"
+            echo "- **Reason**: ${{ steps.decide.outputs.reason }}"
+            echo "- **Active Firmware Runs**: \`${{ steps.decide.outputs.active_runs }}\`"
+            echo "- **Matched Release**: \`${{ steps.decide.outputs.matched_tag || 'none' }}\`"
+            echo "- **Dedup Cache Hit**: \`${{ steps.poll-cache.outputs.cache-hit || 'false' }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
