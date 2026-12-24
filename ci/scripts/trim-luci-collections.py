@@ -26,6 +26,9 @@ REL_PATHS = (
 DEFAULT_DROP = (
     "luci-app-firewall",
     "luci-proto-ppp",
+    # luci-light 里写作 `+IPV6:luci-proto-ipv6`（带 Kconfig 条件前缀），
+    # 桥接光猫不需要任何 IPv6 协议支持
+    "luci-proto-ipv6",
 )
 
 
@@ -51,7 +54,12 @@ def main(argv):
                 continue
             new = line
             for pkg in drop:
-                new = re.sub(r"[ \t]*\+" + re.escape(pkg) + r"\b", "", new)
+                # `+pkg` 以及带 Kconfig 条件的 `+SYMBOL:pkg` 都要去掉
+                new = re.sub(
+                    r"[ \t]*\+(?:[A-Za-z0-9_]+:)?" + re.escape(pkg) + r"\b",
+                    "",
+                    new,
+                )
             if new != line:
                 changed = True
                 print("trim-luci: %s: %s" % (rel, line.strip()[:100]))
