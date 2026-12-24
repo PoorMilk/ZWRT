@@ -37,7 +37,7 @@ jobs:
         id: img
         run: |
           OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
-          IMAGE="${REGISTRY}/${OWNER_LOWER}/zwrt-build-env"
+          IMAGE="${REGISTRY}/${OWNER_LOWER}/zwrt-env"
           SHORT_SHA="${GITHUB_SHA:0:8}"
           {
             echo "image=${IMAGE}"
