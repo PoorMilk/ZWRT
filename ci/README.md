@@ -8,7 +8,7 @@
 | ZTE ZXHN F7005TV3 | `zte_f7005tv3` | 自动编译，未实测 |
 | STAR SG350H（兼容 SG351 / SG350 v1.1） | `star_sg350h` | 自动编译，未实测 |
 
-定位为纯二层桥接光猫（只做 PON + IPTV）：固件只内置 `luci-app-zte-iptv`（VLAN / 组播绑定）与 `luci-app-zte-pon`（PON 状态），只保留 LuCI 自带 bootstrap 主题；防火墙 / dnsmasq / odhcpd / ppp 不编入，IPv6 运行时禁用，不再发布任何可选插件/主题。产物为平铺固件镜像，见 Release，`latest` 指向最新一次 `all` 构建（三款齐全）。
+定位为纯二层桥接光猫（只做 PON + IPTV）：固件只内置 `luci-app-zte-iptv`（VLAN / 组播绑定）与 `luci-app-zte-pon`（PON 状态），只保留 design 主题；防火墙 / dnsmasq / odhcpd / ppp 不编入，IPv6 运行时禁用，不再发布任何可选插件/主题。产物为平铺固件镜像，见 Release，`latest` 指向最新一次 `all` 构建（三款齐全）。
 刷前务必备份原厂分区，确认 TTL 救砖方式。License: MIT / GPL-2.0
 
 

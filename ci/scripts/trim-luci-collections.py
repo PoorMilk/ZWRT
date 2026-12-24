@@ -26,6 +26,9 @@ REL_PATHS = (
 DEFAULT_DROP = (
     "luci-app-firewall",
     "luci-proto-ppp",
+    # luci-light 集合硬依赖 luci-theme-bootstrap（select 优先级高于 is not set），
+    # 主题只保留 design，这里把 bootstrap 依赖断掉
+    "luci-theme-bootstrap",
     # luci-light 里写作 `+IPV6:luci-proto-ipv6`（带 Kconfig 条件前缀），
     # 桥接光猫不需要任何 IPv6 协议支持
     "luci-proto-ipv6",

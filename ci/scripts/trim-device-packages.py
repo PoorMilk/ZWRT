@@ -24,7 +24,7 @@ CONFIG_IN = "target/linux/zte/image/Config.in"
 
 DEFAULT_DROP = (
     # LuCI apps / theme this bridge ONT never uses
-    "luci-theme-design",
+    "luci-theme-bootstrap",
     "luci-app-firewall",
     "luci-app-zte-sqm",
     "luci-i18n-zte-sqm-zh-cn",
@@ -67,7 +67,7 @@ DEFAULT_DROP = (
     "kmod-ipip",
     "kmod-vxlan",
     "kmod-wireguard",
-    "luci-theme-design",
+    "luci-theme-bootstrap",
     "luci-theme-aerowrt",
     "luci-app-cpufreq",
     "luci-app-package-manager",
