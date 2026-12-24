@@ -41,6 +41,23 @@ DEFAULT_DROP = (
     "ppp",
     "ppp-mod-pppoe",
     "luci-proto-ppp",
+    # 隧道 / IPv6 协议 LuCI 与第三方主题：桥接光猫用不到
+    "luci-proto-ipv6",
+    "luci-proto-wireguard",
+    "luci-proto-xfrm",
+    "luci-proto-gre",
+    "luci-theme-design",
+    "luci-theme-aerowrt",
+    "luci-app-cpufreq",
+    "luci-app-package-manager",
+    # 无 USB 存储 / SFTP / NPU QoS 需求
+    "kmod-usb-storage",
+    "kmod-usb-storage-uas",
+    "kmod-loop",
+    "kmod-usb-ledtrig-usbport",
+    "openssh-sftp-server",
+    "npu-qos",
+    "sqm-npu-policy",
 )
 
 BLOCK = re.compile(r"ZTE_ONU_COMMON_PACKAGES\s*:=\s*((?:[^\n]*\\\r?\n)+[^\n]*)")

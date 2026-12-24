@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Repackage OpenWrt build outputs into one self-contained .zip per device (+ Wi-Fi driver variant).
+"""Stage OpenWrt build outputs as flat, fixed-name firmware images (no .zip).
 
-Each archive contains only:
-  - *-squashfs-sysupgrade.bin (if generated; e.g. omitted for zte_g7615 / zte_g7715v5)
-  - *-initramfs.itb           (if generated)
-  - README.txt                (device metadata, flashing hints)
+Per device (and optional Wi-Fi driver variant) two files are emitted:
 
-No checksum lists, no buildinfo/, no manifests — keep the release minimal.
+  zwrt-<slug>[-mt76]-sysupgrade.bin   <- *-squashfs-sysupgrade.bin (if generated)
+  zwrt-<slug>[-mt76]-initramfs.itb    <- *-initramfs.itb           (if generated)
 
-Binary images (.bin/.itb) are stored with ZIP_STORED (already compressed) for instant packing,
-while text metadata uses ZIP_DEFLATED.
+File names carry no timestamp / short SHA so that
+  https://github.com/PoorMilk/ZWRT/releases/latest/download/<name>
+stays a permanent, stable link.
+
+No checksum lists, README.txt, buildinfo/ or manifests are published.
 """
 
 from __future__ import annotations
@@ -20,7 +21,6 @@ import json
 import re
 import shutil
 import sys
-import zipfile
 from pathlib import Path
 
 
@@ -39,78 +39,6 @@ def human_size(num_bytes: int) -> str:
             return f"{int(size)} B" if unit == "B" else f"{size:.2f} {unit}"
         size /= 1024.0
     return f"{num_bytes} B"
-
-
-def build_readme(
-    dev: dict,
-    slug: str,
-    wifi_mode: str,
-    zwrt_sha: str,
-    kernel_ver: str,
-    inner_files: list[str],
-) -> str:
-    name = dev.get("name", slug)
-    tested = dev.get("tested_by_maintainer", False)
-    note = dev.get("note", "")
-
-    wifi_builtin = dev.get("wifi_builtin")
-    if wifi_mode == "none" and wifi_builtin == "ath12k":
-        wifi_desc = "高通 QCN9224 Wi-Fi 7 开源 ath12k 驱动 (kmod-ath12k + ath12k-firmware-qcn9274 + wpad-openssl，上游板型内置)"
-    else:
-        wifi_desc = {
-            "mt76": "开源主线 mac80211 / mt76 驱动 (kmod-mt7915e + kmod-mt7916-firmware + wpad-openssl + zte-wlan-caldata)",
-            "none": "无无线驱动",
-        }.get(wifi_mode, wifi_mode)
-
-    tested_line = (
-        "已实测（维护者自持主力机型）"
-        if tested
-        else "未实测 — 维护者本人仅持有并实测过 ZTE ZXHN F7005MV3 (zte_f7005mv3)，无此真机！"
-    )
-
-    lines = [
-        f"ZWRT Firmware Bundle: {name} ({slug})",
-        "=" * 64,
-        f"Target Profile : {slug}",
-    ]
-    if dev.get("openwrt_profile") and dev["openwrt_profile"] != slug:
-        lines.append(f"Base Profile   : {dev['openwrt_profile']}")
-    if dev.get("kernel_config"):
-        lines.append(f"Kernel Config  : {dev['kernel_config']}")
-    lines.extend(
-        [
-            f"Wi-Fi Driver   : {wifi_desc}",
-            f"Source Commit  : https://github.com/PoorMilk/ZWRT/commit/{zwrt_sha}",
-            f"Linux Kernel   : {kernel_ver}",
-            f"Tested Status  : {tested_line}",
-        ]
-    )
-    if note:
-        lines.append(f"Device Note    : {note}")
-
-    lines.extend(
-        [
-            "",
-            "Included Firmware Files:",
-            *[f"  - {fn}" for fn in inner_files],
-            "",
-            "Usage Guide:",
-            "  1. *-initramfs.itb",
-            "     内存引导镜像（不写入闪存），用于首次 TTL/TFTP 引导进入临时系统备份原厂分区或救砖。",
-            "  2. *-squashfs-sysupgrade.bin",
-            "     正式持久化镜像，用于在内存版中首次 sysupgrade -n 刷入，或后续在 LuCI/SSH 日常升级。",
-            "",
-            "Documentation & Safety Redlines:",
-            "  https://github.com/fxfall/ZWRT/tree/next/docs/README.md",
-            "",
-            "Online Optional APK Repository (pre-configured in /etc/apk/repositories.d/zwrt.list):",
-            "  https://poormilk.github.io/ZWRT/",
-            "  apk update && apk add <package-name>",
-            "  (To refresh manually: wget -qO /etc/apk/repositories.d/zwrt.list https://poormilk.github.io/ZWRT/zwrt.list)",
-            "",
-        ]
-    )
-    return "\n".join(lines)
 
 
 def main() -> int:
@@ -139,7 +67,8 @@ def main() -> int:
         print("ERROR: Empty profiles list", file=sys.stderr)
         return 1
 
-    zip_checksums: list[str] = []
+    checksums: list[str] = []
+    suffix = f"-{args.wifi}" if args.wifi == "mt76" else ""
 
     for slug in profiles:
         dev_meta = by_slug.get(slug, {"slug": slug, "name": slug})
@@ -158,51 +87,25 @@ def main() -> int:
                 print(f"  {item.name}", file=sys.stderr)
             return 1
 
-        suffix = f"-{args.wifi}" if args.wifi == "mt76" else ""
-        # 文件名不带时间戳/短 SHA，保证永久链接稳定
-        zip_name = f"zwrt-{slug}{suffix}.zip"
-        zip_path = out_dir / zip_name
-
-        inner_entries: list[tuple[Path, str]] = []
         for src in matched:
-            inner_name = src.name
-            if openwrt_slug != slug:
-                inner_name = inner_name.replace(f"-{openwrt_slug}-", f"-{slug}-", 1)
-            if args.wifi == "mt76":
-                inner_name = inner_name.replace(f"{slug}-", f"{slug}-{args.wifi}-", 1)
-            inner_entries.append((src, inner_name))
-        readme_txt = build_readme(
-            dev=dev_meta,
-            slug=slug,
-            wifi_mode=args.wifi,
-            zwrt_sha=args.zwrt_sha,
-            kernel_ver=args.kernel_ver,
-            inner_files=[name for _, name in inner_entries],
-        )
-
-        with zipfile.ZipFile(zip_path, mode="w") as zf:
-            for src, inner_name in inner_entries:
-                # Firmware blobs are already compressed; ZIP_STORED avoids wasted CPU & size inflation
-                zf.write(src, arcname=inner_name, compress_type=zipfile.ZIP_STORED)
-            zf.writestr("README.txt", readme_txt, compress_type=zipfile.ZIP_DEFLATED)
-
-        zhash = sha256_file(zip_path)
-        zip_checksums.append(f"{zhash}  {zip_name}")
-        print(
-            f"[OK] Packed {zip_name} ({human_size(zip_path.stat().st_size)}) "
-            f"<- {', '.join(name for _, name in inner_entries)}"
-        )
+            kind = "sysupgrade.bin" if src.name.endswith("-squashfs-sysupgrade.bin") else "initramfs.itb"
+            # 固定文件名，不带时间戳 / 短 SHA，保证 releases/latest/download/<name> 永久有效
+            dst_name = f"zwrt-{slug}{suffix}-{kind}"
+            dst_path = out_dir / dst_name
+            shutil.copy2(src, dst_path)
+            checksums.append(f"{sha256_file(dst_path)}  {dst_name}")
+            print(f"[OK] Staged {dst_name} ({human_size(dst_path.stat().st_size)}) <- {src.name}")
 
     # Optionally include ImageBuilder tarball if explicitly enabled
     for ib in sorted(target_dir.glob("*imagebuilder*.tar.*")):
         dst_name = f"{args.job_id}-{ib.name}" if args.wifi == "mt76" else ib.name
         dst_path = out_dir / dst_name
         shutil.copy2(ib, dst_path)
-        zip_checksums.append(f"{sha256_file(dst_path)}  {dst_name}")
+        checksums.append(f"{sha256_file(dst_path)}  {dst_name}")
         print(f"[OK] Copied ImageBuilder {dst_name} ({human_size(dst_path.stat().st_size)})")
 
     (out_dir / f"{args.job_id}.sha256sums").write_text(
-        "\n".join(sorted(zip_checksums, key=lambda l: l.split()[-1])) + "\n",
+        "\n".join(sorted(checksums, key=lambda l: l.split()[-1])) + "\n",
         encoding="utf-8",
     )
     return 0

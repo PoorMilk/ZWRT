@@ -86,7 +86,7 @@ def collect_latest_firmware(
 
     # Precompile exact boundary regexes per device slug:
     # 1. Repackaged single-bundle archive: zwrt-<slug>[-mt76|-mtwifi][-<sha>].zip
-    # 2. Legacy raw firmware images: ...-<slug>-(mt76-|mtwifi-)?(squashfs-sysupgrade.bin|initramfs.itb)
+    # 2. Flat firmware images: zwrt-<slug>[-mt76]-(sysupgrade.bin|initramfs.itb) / legacy ...-<slug>-(squashfs-sysupgrade.bin|initramfs.itb)
     slug_patterns: list[tuple[dict[str, Any], re.Pattern[str], re.Pattern[str]]] = [
         (
             d,
@@ -94,7 +94,7 @@ def collect_latest_firmware(
                 rf"^zwrt-{re.escape(d['slug'])}(?:-(mt76|mtwifi))?(?:-[0-9a-fA-F]{{7,12}})?\.zip$"
             ),
             re.compile(
-                rf"-{re.escape(d['slug'])}-(?:(mt76|mtwifi)-)?(squashfs-sysupgrade\.bin|initramfs\.itb)$"
+                rf"-{re.escape(d['slug'])}-(?:(mt76|mtwifi)-)?(?:(?:squashfs-)?sysupgrade\.bin|initramfs\.itb)$"
             ),
         )
         for d in devices

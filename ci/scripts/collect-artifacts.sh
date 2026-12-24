@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Repackage compiled firmware images into one .zip archive per device (+ Wi-Fi driver variant)
-# so each device (or Wi-Fi driver variant) produces exactly ONE file in GitHub Releases.
+# Stage compiled firmware images as flat, fixed-name files per device (+ Wi-Fi driver variant):
+#   zwrt-<slug>[-mt76]-sysupgrade.bin / zwrt-<slug>[-mt76]-initramfs.itb
 #
 # Usage:
 #   collect-artifacts.sh <zwrt_dir> <out_dir> <job_id> <profiles_csv> <wifi_mode> <zwrt_sha> <kernel_ver>

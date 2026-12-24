@@ -331,6 +331,14 @@ jobs:
       - name: Trim unused device packages
         run: python3 ci/scripts/trim-device-packages.py "$ZWRT_DIR"
 
+      - name: Apply CI overlay (runtime defaults - IPv6 off)
+        run: |
+          if [ -d ci/overlay ]; then
+            mkdir -p "$ZWRT_DIR/files"
+            cp -a ci/overlay/. "$ZWRT_DIR/files/"
+            find "$ZWRT_DIR/files" -type f | sed 's/^/  overlay: /'
+          fi
+
       - name: Sync external OpenWrt packages
         env:
           EXTERNAL_PKGS_LOCK: ${{ needs.plan.outputs.external_pkgs_lock }}
@@ -718,7 +726,7 @@ jobs:
           path: /tmp/apk-repo-upload/*
           retention-days: 1
 
-      - name: Repackage per-device firmware bundles (.zip) & checksums
+      - name: Stage per-device firmware images & checksums
         run: |
           bash ci/scripts/collect-artifacts.sh \
             "$ZWRT_DIR" \
@@ -787,7 +795,7 @@ jobs:
           KERNEL: ${{ needs.plan.outputs.kernel_version }}
           ZWRT_SHA: ${{ needs.plan.outputs.zwrt_sha }}
         run: |
-          # 只上架固件压缩包：sha256sums / buildinfo / manifest 一律不发
+          # 只上架平铺固件镜像：sha256sums / buildinfo / manifest 一律不发
           rm -f release-assets/*.sha256sums release-assets/sha256sums.txt
           rm -rf release-assets/buildinfo
           ls -lh release-assets/
@@ -806,7 +814,7 @@ jobs:
             echo "${TITLE} · 内核 ${KERNEL}"
             echo ""
             echo "- 源码提交: https://github.com/${GH_REPO}/commit/${ZWRT_SHA}"
-            echo "- 刷机：TTL/TFTP 先引导 \`*initramfs.itb\`，进系统后 \`sysupgrade -n\` 刷 \`*sysupgrade.bin\`"
+            echo "- 刷机：TTL/TFTP 先引导 \`zwrt-<机型>-initramfs.itb\`，进系统后 \`sysupgrade -n\` 刷 \`zwrt-<机型>-sysupgrade.bin\`"
             echo "- 默认 LAN 192.168.1.1 无密码；PON 与 LAN 口角色按机型板级定义"
             echo "- 在线 APK 源: ${PAGES_URL}/"
             echo "- 仅维护者自有设备经实机验证，其余为上游配置自动编译，刷前自行备份关键分区"
@@ -818,7 +826,7 @@ jobs:
             LATEST_FLAG="--latest"
           fi
 
-          gh release create "$TAG" release-assets/*.zip \
+          gh release create "$TAG" release-assets/* \
             -R "$GH_REPO" \
             --target "${{ github.ref_name }}" \
             --title "$TITLE" \
