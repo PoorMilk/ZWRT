@@ -94,7 +94,7 @@ def collect_latest_firmware(
                 rf"^zwrt-{re.escape(d['slug'])}(?:-(mt76|mtwifi))?(?:-[0-9a-fA-F]{{7,12}})?\.zip$"
             ),
             re.compile(
-                rf"-{re.escape(d['slug'])}-(?:(mt76|mtwifi)-)?(?:(?:squashfs-)?sysupgrade\.bin|initramfs\.itb)$"
+                rf"-{re.escape(d['slug'])}-(?:(mt76|mtwifi)-)?((?:squashfs-)?sysupgrade\.bin|initramfs\.itb)$"
             ),
         )
         for d in devices
