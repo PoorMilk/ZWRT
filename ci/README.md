@@ -16,7 +16,7 @@
 
 - `ci/scripts/`：构建脚本（矩阵规划、缓存 key、配置生成、打包、APK 源发布等）
 - `ci/configs/`：机型表与精简配置
-- `ci/docker/`：预编译构建环境（`ghcr.io/poormilk/zwrt-build-env:ubuntu24.04`）
+- `ci/docker/`：预编译构建环境（`ghcr.io/poormilk/zwrt-env:ubuntu24.04`）
 
 ## 工作流（`.github/workflows/`）
 
@@ -26,7 +26,7 @@
 | `sync.yml` | Sync ZWRT | 每天 16:00 UTC（00:00 北京）+ 手动 | 把 `fxfall/ZWRT@next` 同步到本 fork 的 `next` |
 | `poll-upstream.yml` | Poll Upstream ZWRT Updates | 每小时 :17 | `next` 有新提交时自动触发 `firmware.yml`（只改 `ci/`、`.github/` 的提交会跳过） |
 | `toolchain.yml` | ZWRT Toolchain Cache | 每周日 02:00 UTC + 手动 | 预热预编译工具链缓存（Release `toolchain-cache`） |
-| `docker-env.yml` | ZWRT Build Env | `ci/docker/**` 变更 + 每月 1 日 + 手动 | 构建并推送 ghcr.io 构建镜像（需先在 GitHub 网页把 `zwrt-build-env` 包关联到本仓库，否则推送会被拒；镜像已存在，不影响固件编译） |
+| `docker-env.yml` | ZWRT Build Env | `ci/docker/**` 变更 + 每月 1 日 + 手动 | 构建并推送 `ghcr.io/poormilk/zwrt-env:ubuntu24.04` 构建镜像 |
 
 ## 发布规则
 

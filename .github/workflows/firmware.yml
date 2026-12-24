@@ -49,7 +49,7 @@ concurrency:
 
 env:
   GH_REPO: ${{ github.repository }}
-  BUILD_IMAGE: ghcr.io/poormilk/zwrt-build-env:ubuntu24.04
+  BUILD_IMAGE: ghcr.io/poormilk/zwrt-env:ubuntu24.04
   ZWRT_REPO: https://github.com/PoorMilk/ZWRT.git
   ZWRT_DIR: /workdir/zwrt
   PAGES_URL: https://poormilk.github.io/ZWRT
